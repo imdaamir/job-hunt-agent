@@ -666,9 +666,10 @@ def write_page(jobs, now):
         src = j["source"] + (" (also on " + ", ".join(j["also"]) + ")" if j.get("also") else "")
         meta = " · ".join(x for x in [html.escape(j["location"]), ago(j.get("posted")), html.escape(src), unchecked] if x)
         return (f"<a class='job' data-key='{html.escape(j['key'], quote=True)}' data-region='{html.escape(region)}' href='{html.escape(j['url'])}' target='_blank' rel='noopener'>"
-                f"<div class='top'>{comp}{'<span class=new>New</span>' if new else ''}"
-                f"<button class='ap' type='button' title='Mark as applied'>Applied?</button></div>"
-                f"<div class='title'>{html.escape(j['title'])}</div><div class='meta'>{meta}</div></a>")
+                f"<div class='top'>{comp}{'<span class=new>New</span>' if new else ''}</div>"
+                f"<div class='title'>{html.escape(j['title'])}</div><div class='meta'>{meta}</div>"
+                f"<div class='acts'><button class='act' type='button' data-s='applied'>Applied</button>"
+                f"<button class='act' type='button' data-s='skipped'>Skip</button></div></a>")
 
     key = lambda j: j.get("posted") or datetime(1970, 1, 1, tzinfo=timezone.utc)
 
@@ -725,34 +726,53 @@ h2{{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--mut
 .empty{{color:var(--muted)}}
 .picks .job{{border-color:#ddd6fe}}.rank{{font:600 12px Inter,sans-serif;color:#fff;background:var(--accent);border-radius:999px;min-width:22px;height:22px;display:inline-flex;align-items:center;justify-content:center;margin-right:8px}}
 .top{{justify-content:flex-start!important;gap:8px}}.top .new{{margin-left:auto}}
-.ap{{font:500 12px Inter,sans-serif;border:1px solid var(--line);background:#fff;color:var(--muted);padding:4px 10px;border-radius:999px;cursor:pointer;margin-left:auto}}.new+.ap{{margin-left:0}}
-.ap:hover{{border-color:var(--ink);color:var(--ink)}}.job.done{{opacity:.55}}.job.done .ap{{background:#dcfce7;border-color:#86efac;color:#166534}}.job.done .title{{text-decoration:line-through}}.job.done .rank{{display:none}}.why{{color:var(--muted);font-size:13px;margin:-4px 0 14px}}footer{{color:#9ca3af;font-size:12px;margin-top:48px}}
+.acts{{display:flex;gap:6px;margin-top:12px}}
+.act{{font:500 12px Inter,sans-serif;border:1px solid var(--line);background:#fff;color:var(--muted);padding:4px 10px;border-radius:999px;cursor:pointer}}
+.act:hover{{border-color:var(--ink);color:var(--ink)}}
+.job.applied,.job.skipped{{opacity:.6}}.job.applied .title,.job.skipped .title{{text-decoration:line-through}}.job.applied .rank,.job.skipped .rank{{display:none}}
+.job.applied .act[data-s=applied]{{background:#dcfce7;border-color:#86efac;color:#166534}}.job.skipped .act[data-s=skipped]{{background:#f3f4f6;border-color:#d1d5db;color:var(--ink)}}
+.head{{display:flex;justify-content:space-between;align-items:center;gap:16px}}.fwrap{{position:relative}}
+#fbtn{{display:flex;align-items:center;gap:6px;font:500 13px Inter,sans-serif;border:1px solid var(--line);background:#fff;color:var(--ink);padding:8px 12px;border-radius:10px;cursor:pointer}}
+#fmenu{{position:absolute;right:0;top:calc(100% + 6px);background:#fff;border:1px solid var(--line);border-radius:10px;box-shadow:0 8px 24px rgba(17,24,39,.08);padding:4px;min-width:160px;z-index:5}}
+#fmenu button{{display:block;width:100%;text-align:left;font:500 13px Inter,sans-serif;border:0;background:none;padding:8px 10px;border-radius:6px;cursor:pointer;color:var(--ink)}}
+#fmenu button:hover{{background:#f3f4f6}}#fmenu button.on{{background:#f3f4f6;font-weight:600}}.why{{color:var(--muted);font-size:13px;margin:-4px 0 14px}}footer{{color:#9ca3af;font-size:12px;margin-top:48px}}
 </style></head><body><main>
-<h1>Aamir's job board</h1>
+<header class="head"><h1>Aamir's job board</h1>
+<div class="fwrap"><button id="fbtn" type="button" aria-label="Filter by status" title="Filter by status"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18l-7 8v6l-4 2v-8z"/></svg><span id="flabel">All</span></button>
+<div id="fmenu" hidden><button data-v="all" class="on">All</button><button data-v="open">Not applied</button><button data-v="applied">Applied</button><button data-v="skipped">Skipped</button></div></div></header>
 <p class="sub">Product and UX designer roles from the past week · updated {ist:%a %d %b, %H:%M} IST</p>
 <div class="chips">{chips}</div>
 {''.join(sections)}
-<section id="applied" hidden><h2>Applied<span class='count' id="apcount">0</span></h2><div class='grid'></div></section>
-<footer>Ticks for "Applied" are saved in this browser only. Updated every morning at 9 AM India time.</footer>
+<section id="applied" class="bin" hidden><h2>Applied<span class='count'>0</span></h2><div class='grid'></div></section>
+<section id="skipped" class="bin" hidden><h2>Skipped<span class='count'>0</span></h2><div class='grid'></div></section>
+<footer>Applied and Skipped are saved in this browser only. Updated every morning at 9 AM India time.</footer>
 </main><script>
-let applied={{}};try{{applied=JSON.parse(localStorage.getItem('applied')||'{{}}')}}catch(e){{}}
-const save=()=>{{try{{localStorage.setItem('applied',JSON.stringify(applied))}}catch(e){{}}}};
+let st={{}};try{{st=JSON.parse(localStorage.getItem('status')||'{{}}');const old=JSON.parse(localStorage.getItem('applied')||'{{}}');for(const k in old)if(!st[k])st[k]='applied'}}catch(e){{}}
+const save=()=>{{try{{localStorage.setItem('status',JSON.stringify(st))}}catch(e){{}}}};
 const homes=new Map();document.querySelectorAll('.job').forEach(j=>homes.set(j,j.parentNode));
+let view='all';
 function layout(){{
-  const box=document.querySelector('#applied .grid');let n=0;
   document.querySelectorAll('.job').forEach(j=>{{
-    const done=!!applied[j.dataset.key];j.classList.toggle('done',done);
-    j.querySelector('.ap').textContent=done?'\u2713 Applied':'Applied?';
-    if(done){{box.appendChild(j);n++}}else if(j.parentNode===box)homes.get(j).appendChild(j);
+    const s=st[j.dataset.key]||'';j.classList.toggle('applied',s==='applied');j.classList.toggle('skipped',s==='skipped');
+    j.querySelector('[data-s=applied]').textContent=s==='applied'?'\u2713 Applied':'Applied';
+    j.querySelector('[data-s=skipped]').textContent=s==='skipped'?'Skipped':'Skip';
+    const box=s?document.querySelector('#'+s+' .grid'):homes.get(j);if(j.parentNode!==box)box.appendChild(j);
   }});
-  document.getElementById('applied').hidden=!n;document.getElementById('apcount').textContent=n;
   const picks=document.querySelector('.picks .grid');
   if(picks){{[...picks.children].sort((a,b)=>+a.dataset.r-+b.dataset.r).forEach((j,i)=>{{picks.appendChild(j);j.style.display=i<10?'':'none';const r=j.querySelector('.rank');if(r)r.textContent=i+1}})}}
-  document.querySelectorAll('section').forEach(s=>{{if(s.id!=='applied'&&!s.classList.contains('picks')){{const c=s.querySelector('.count');if(c)c.textContent=s.querySelectorAll('.job').length}}}});
+  document.querySelectorAll('section').forEach(sec=>{{const c=sec.querySelector('h2 .count');if(c)c.textContent=sec.querySelectorAll('.job').length;
+    const n=sec.querySelectorAll('.job').length,bin=sec.classList.contains('bin');
+    sec.hidden=view==='all'?(bin&&!n):view==='open'?bin:(sec.id!==view||!n);
+  }});
 }}
 document.querySelectorAll('.picks .job').forEach((j,i)=>j.dataset.r=i);
-document.querySelectorAll('.ap').forEach(b=>b.onclick=e=>{{e.preventDefault();e.stopPropagation();
-  const k=b.closest('.job').dataset.key;if(applied[k])delete applied[k];else applied[k]=Date.now();save();layout()}});
+document.querySelectorAll('.act').forEach(b=>b.onclick=e=>{{e.preventDefault();e.stopPropagation();
+  const k=b.closest('.job').dataset.key,v=b.dataset.s;if(st[k]===v)delete st[k];else st[k]=v;save();layout()}});
+const fm=document.getElementById('fmenu');
+document.getElementById('fbtn').onclick=e=>{{e.stopPropagation();fm.hidden=!fm.hidden}};
+document.addEventListener('click',()=>fm.hidden=true);
+fm.querySelectorAll('button').forEach(b=>b.onclick=()=>{{view=b.dataset.v;fm.querySelectorAll('button').forEach(x=>x.classList.toggle('on',x===b));
+  document.getElementById('flabel').textContent=b.textContent;fm.hidden=true;layout()}});
 layout();
 document.querySelectorAll('.chips button').forEach(b=>b.onclick=()=>{{
   document.querySelectorAll('.chips button').forEach(x=>x.classList.toggle('on',x===b));

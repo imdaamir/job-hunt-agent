@@ -12,7 +12,7 @@ Every day at 9:00 AM India time, this emails me one digest of new product and UX
 
 - The same job from different sites (company board, Google Jobs, LinkedIn, Naukri) shows once, with "also on" listing the other sites.
 - The agent keeps a list of jobs it has already shown (`seen.json` on the page). The email only carries jobs it hasn't shown before. The page keeps the past week, and the green New tag marks jobs first found today.
-- Tap **Applied?** on any card to tick it. Ticked jobs move to an Applied section at the bottom and drop out of the Top 10. Ticks are saved in that browser only.
+- Each card has **Applied** and **Skip** buttons at the bottom left. Marked jobs move to their own section and drop out of the Top 10. The filter icon at the top right shows All, Not applied, Applied or Skipped. These marks are saved in that browser only.
 
 ## What counts as a match
 

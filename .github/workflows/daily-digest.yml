@@ -9,7 +9,7 @@ on:
         description: "How many days back to look"
         default: "1"
       dry_run:
-        description: "Test run without sending the email (yes/no)"
+        description: "Skip the email, only update the page (yes/no)"
         default: "no"
 
 permissions:
@@ -48,14 +48,12 @@ jobs:
         run: python agent.py
 
       - name: Prepare the web page
-        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run == 'yes') }}
         uses: actions/upload-pages-artifact@v3
         with:
           path: site
 
       - name: Publish the web page
         id: deploy
-        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run == 'yes') }}
         continue-on-error: true   # the email still goes out if the page can't be published
         uses: actions/deploy-pages@v4
 

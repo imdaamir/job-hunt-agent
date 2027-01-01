@@ -1,6 +1,6 @@
 # Aamir's job hunt agent
 
-Every day at 9:00 AM India time, this emails me one digest of new product and UX designer roles.
+Every day at 9:00 AM India time, this emails me one digest of new product and UX designer roles, and updates a web page with the past week of roles: https://imdaamir.github.io/job-hunt-agent/
 
 ## Where it looks
 

@@ -20,6 +20,8 @@ Settings come from environment variables (GitHub secrets):
 
 import csv
 import email
+import email.utils
+import json
 import html
 import imaplib
 import os
@@ -295,7 +297,7 @@ def search_company_boards(companies, since):
             found.append({
                 "company": company["company"], "tier": company["tier"],
                 "region": region, "title": j["title"], "location": j["location"],
-                "url": j["url"], "source": board,
+                "url": j["url"], "source": board, "posted": j["posted"],
             })
     return found, coverage
 
@@ -337,7 +339,7 @@ def search_google_jobs(companies, key):
                 "company": comp, "tier": match["tier"] if match else "Not on your list",
                 "region": region_of(j.get("location", "")), "title": title,
                 "location": j.get("location", ""), "url": link or j.get("share_link", ""),
-                "source": "Google Jobs",
+                "source": "Google Jobs", "posted": datetime.now(timezone.utc),
             })
     return found, f"Google Jobs search ran {len(GOOGLE_QUERIES)} searches."
 
@@ -386,6 +388,12 @@ def read_alert_emails(address, password, since):
             for num in (ids[0].split() if status == "OK" else [])[-40:]:
                 _, msg_data = box.fetch(num, "(RFC822)")
                 msg = email.message_from_bytes(msg_data[0][1])
+                try:
+                    sent = email.utils.parsedate_to_datetime(msg.get("Date")).astimezone(timezone.utc)
+                except Exception:
+                    sent = datetime.now(timezone.utc)
+                if sent < since:
+                    continue
                 body = ""
                 for part in msg.walk():
                     if part.get_content_type() == "text/html":
@@ -405,7 +413,8 @@ def read_alert_emails(address, password, since):
                         continue
                     seen.add(url)
                     found.append({"company": "", "tier": "Not on your list", "region": "",
-                                  "title": text, "location": "", "url": url, "source": source})
+                                  "title": text, "location": "", "url": url, "source": source,
+                                  "posted": sent})
         box.logout()
     except Exception as e:
         return found, f"Could not read alert emails: {e}"
@@ -471,6 +480,93 @@ def send(address, password, to, subject, body_html):
         s.sendmail(address, [to], msg.as_string())
 
 
+# ---------------------------------------------------------------- web page
+
+
+def write_page(jobs, now):
+    """Write site/index.html: the past week of roles, newest first, with filters."""
+    os.makedirs(os.path.join(HERE, "site"), exist_ok=True)
+    ist = now + timedelta(hours=5, minutes=30)
+
+    def ago(dt):
+        if not dt:
+            return ""
+        h = (now - dt).total_seconds() / 3600
+        return "today" if h < 24 else ("yesterday" if h < 48 else f"{int(h // 24)} days ago")
+
+    def card(j):
+        new = j.get("posted") and (now - j["posted"]).total_seconds() < 26 * 3600
+        region = j["region"] or "Alerts"
+        comp = f"<span class='co'>{html.escape(j['company'])}</span>" if j["company"] else ""
+        meta = " · ".join(x for x in [html.escape(j["location"]), ago(j.get("posted")), j["source"]] if x)
+        return (f"<a class='job' data-region='{html.escape(region)}' href='{html.escape(j['url'])}' target='_blank' rel='noopener'>"
+                f"<div class='top'>{comp}{'<span class=new>New</span>' if new else ''}</div>"
+                f"<div class='title'>{html.escape(j['title'])}</div><div class='meta'>{meta}</div></a>")
+
+    key = lambda j: j.get("posted") or datetime(1970, 1, 1, tzinfo=timezone.utc)
+    target = [j for j in jobs if j["tier"] != "Not on your list"]
+    others = [j for j in jobs if j["tier"] == "Not on your list" and j["source"] == "Google Jobs"]
+    alerts = [j for j in jobs if j["source"] in ("LinkedIn", "Naukri")]
+
+    sections = []
+    for tier in TIER_ORDER[:-1]:
+        items = sorted((j for j in target if j["tier"] == tier), key=key, reverse=True)
+        if items:
+            sections.append(f"<section><h2>{tier}<span class='count'>{len(items)}</span></h2>"
+                            f"<div class='grid'>{''.join(card(j) for j in items)}</div></section>")
+    if not target:
+        sections.append("<section><h2>Your target list</h2><p class='empty'>No new roles at your target companies this week.</p></section>")
+    if others:
+        sections.append(f"<section><h2>Other companies<span class='count'>{len(others)}</span></h2>"
+                        f"<div class='grid'>{''.join(card(j) for j in sorted(others, key=key, reverse=True))}</div></section>")
+    if alerts:
+        sections.append(f"<section data-alerts><h2>LinkedIn &amp; Naukri alerts<span class='count'>{len(alerts)}</span></h2>"
+                        f"<div class='grid'>{''.join(card(j) for j in sorted(alerts, key=key, reverse=True))}</div></section>")
+
+    filters = ["All"] + REGION_ORDER + ["Alerts"]
+    chips = "".join(f"<button data-f='{f}'{' class=on' if f == 'All' else ''}>{'LinkedIn & Naukri' if f == 'Alerts' else f}</button>" for f in filters)
+
+    page = f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex">
+<title>Aamir's job board</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+:root{{--ink:#111827;--muted:#6b7280;--line:#e5e7eb;--bg:#fafafa;--accent:#6d28d9}}
+*{{box-sizing:border-box}}body{{margin:0;font-family:Inter,system-ui,sans-serif;color:var(--ink);background:var(--bg)}}
+main{{max-width:1040px;margin:0 auto;padding:48px 24px 80px}}
+h1{{font-size:32px;font-weight:700;letter-spacing:-.02em;margin:0}}
+.sub{{color:var(--muted);margin:8px 0 28px}}
+.chips{{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:32px}}
+.chips button{{font:500 13px Inter,sans-serif;border:1px solid var(--line);background:#fff;color:var(--ink);padding:8px 14px;border-radius:999px;cursor:pointer}}
+.chips button.on{{background:var(--ink);color:#fff;border-color:var(--ink)}}
+section{{margin-bottom:40px}}
+h2{{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);font-weight:600;margin:0 0 12px;display:flex;gap:8px;align-items:center}}
+.count{{background:#f3f4f6;color:var(--ink);border-radius:999px;padding:2px 8px;font-size:12px;letter-spacing:0}}
+.grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px}}
+.job{{display:block;background:#fff;border:1px solid var(--line);border-radius:12px;padding:16px;text-decoration:none;color:inherit;transition:border-color .15s,box-shadow .15s}}
+.job:hover{{border-color:#c4b5fd;box-shadow:0 4px 16px rgba(17,24,39,.06)}}
+.top{{display:flex;justify-content:space-between;align-items:center;min-height:20px}}
+.co{{font-weight:600;font-size:14px}}.new{{font-size:11px;font-weight:600;color:#166534;background:#dcfce7;padding:2px 8px;border-radius:999px}}
+.title{{font-size:15px;font-weight:500;margin:6px 0;color:#1d4ed8}}.meta{{font-size:12px;color:var(--muted)}}
+.empty{{color:var(--muted)}}footer{{color:#9ca3af;font-size:12px;margin-top:48px}}
+</style></head><body><main>
+<h1>Aamir's job board</h1>
+<p class="sub">Product and UX designer roles from the past week · updated {ist:%a %d %b, %H:%M} IST</p>
+<div class="chips">{chips}</div>
+{''.join(sections)}
+<footer>Updated every morning at 9 AM India time.</footer>
+</main><script>
+document.querySelectorAll('.chips button').forEach(b=>b.onclick=()=>{{
+  document.querySelectorAll('.chips button').forEach(x=>x.classList.toggle('on',x===b));
+  const f=b.dataset.f;
+  document.querySelectorAll('.job').forEach(j=>j.style.display=(f==='All'||j.dataset.region===f)?'':'none');
+  document.querySelectorAll('section').forEach(s=>{{const any=[...s.querySelectorAll('.job')].some(j=>j.style.display!=='none');s.style.display=(any||!s.querySelector('.job'))&&(f==='All'||any)?'':'none'}});
+}});
+</script></body></html>"""
+    with open(os.path.join(HERE, "site", "index.html"), "w", encoding="utf-8") as f:
+        f.write(page)
+
+
 # ---------------------------------------------------------------- main
 
 
@@ -481,13 +577,19 @@ def main():
     dry = os.environ.get("DRY_RUN", "") == "1"
     days = os.environ.get("LOOKBACK_DAYS", "").strip()
     hours = float(days) * 24 if days else float(os.environ.get("LOOKBACK_HOURS") or 26)
-    since = datetime.now(timezone.utc) - timedelta(hours=hours)
+    now = datetime.now(timezone.utc)
+    since = now - timedelta(hours=hours)          # window for the email
+    page_since = min(since, now - timedelta(days=7))  # the web page shows the past week
 
     companies = load_companies()
     t0 = time.time()
-    board_jobs, coverage = search_company_boards(companies, since)
+    board_all, coverage = search_company_boards(companies, page_since)
     google_jobs, gnote = search_google_jobs(companies, os.environ.get("SERPAPI_KEY", "").strip())
-    alert_jobs, anote = read_alert_emails(address, password, since)
+    alert_all, anote = read_alert_emails(address, password, page_since)
+    write_page(board_all + google_jobs + alert_all, now)
+    recent = lambda j: j.get("posted") and j["posted"] >= since
+    board_jobs = [j for j in board_all if recent(j)]
+    alert_jobs = [j for j in alert_all if recent(j)]
 
     # drop Google results that duplicate a board result
     seen = {(j["company"].lower(), j["title"].lower()) for j in board_jobs}

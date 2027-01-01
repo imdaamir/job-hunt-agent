@@ -10,9 +10,12 @@ Every day at 9:00 AM India time, this emails me one digest of new product and UX
 
 ## What counts as a match
 
+The digest and the page open with a **Top 10 for you**, ranked by how fresh the post is, then dream companies, Bengaluru, and B2B or AI work.
+
+
 - Titles: product designer, UX designer, UI/UX designer, interaction designer, experience designer, including senior roles.
 - Dropped: lead, principal, staff, manager, director, head, intern, and graphic, motion, brand or other non-product design roles.
-- Experience: roles asking for 5 or more years are dropped.
+- Experience: roles asking for 4 or more years (for example "4-6 years") are dropped. Alert emails rarely show experience, so senior titles from LinkedIn and Naukri alerts are skipped.
 - Location: Bengaluru first, then the rest of India, then the Gulf. Roles elsewhere in the world only for companies on the "Rest of the world" tab.
 - Only roles posted since the last daily run.
 

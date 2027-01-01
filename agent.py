@@ -49,6 +49,10 @@ TITLE_INCLUDE = re.compile(
     r"[\s\-/&]*design(er)?\b",
     re.I,
 )
+FIT_WORDS = re.compile(
+    r"\b(b2b|saas|enterprise|ai|agent|agents|agentic|llm|genai|fintech|platform|workflow|"
+    r"workflows|developer|devtools|automation|dashboard)\b", re.I)
+
 TITLE_EXCLUDE = re.compile(
     r"\b(lead|principal|staff|director|head|manager|vp|vice president|chief|intern|internship|"
     r"graphic|motion|industrial|interior|fashion|hardware|mechanical|instructional|"
@@ -56,7 +60,9 @@ TITLE_EXCLUDE = re.compile(
     r"engineer|developer|researcher|research)\b",
     re.I,
 )
-MAX_MIN_YEARS = 4  # drop roles whose minimum experience is 5+ years
+SENIOR = re.compile(r"\b(senior|sr\.?)\b", re.I)
+YRS_NEAR = re.compile(r"\d{1,2}\s*(?:-|–|to)\s*\d{1,2}\s*(?:yrs|years)", re.I)
+MAX_MIN_YEARS = 3  # drop roles that ask for 4+ years (e.g. "4-6 years")
 
 YEARS = re.compile(
     r"(\d{1,2})\s*(?:\+|plus)?\s*(?:-|–|to)?\s*(\d{1,2})?\s*\+?\s*(?:years|yrs)", re.I
@@ -298,6 +304,8 @@ def search_company_boards(companies, since):
                 "company": company["company"], "tier": company["tier"],
                 "region": region, "title": j["title"], "location": j["location"],
                 "url": j["url"], "source": board, "posted": j["posted"],
+                "fit": bool(FIT_WORDS.search(j["title"] + " " + j["text"])),
+                "years": min_years(j["text"]),
             })
     return found, coverage
 
@@ -385,7 +393,7 @@ def read_alert_emails(address, password, since):
         day = since.strftime("%d-%b-%Y")
         for source, sender, pattern in ALERT_SOURCES:
             status, ids = box.search(None, f'(SINCE {day} FROM "{sender}")')
-            for num in (ids[0].split() if status == "OK" else [])[-40:]:
+            for num in (ids[0].split() if status == "OK" else [])[-60:]:
                 _, msg_data = box.fetch(num, "(RFC822)")
                 msg = email.message_from_bytes(msg_data[0][1])
                 try:
@@ -405,6 +413,14 @@ def read_alert_emails(address, password, since):
                     m = pattern.search(href or "")
                     if not m or not title_ok(text):
                         continue
+                    # alert emails rarely show experience, so senior titles can't be checked: skip them
+                    if SENIOR.search(text):
+                        continue
+                    # Naukri alerts print experience (e.g. "4-6 Yrs") next to each job
+                    pos = body.find(href)
+                    nearby = strip_html(body[pos:pos + 1500]) if pos >= 0 else ""
+                    if not experience_ok(" ".join(YRS_NEAR.findall(nearby)[:1])):
+                        continue
                     if source == "LinkedIn":
                         url = f"https://www.linkedin.com/jobs/view/{m.group(1)}"
                     else:
@@ -421,10 +437,52 @@ def read_alert_emails(address, password, since):
     return found, f"Read LinkedIn and Naukri alert emails since {since:%d %b}."
 
 
+# ---------------------------------------------------------------- ranking
+
+TIER_POINTS = {"Dream": 25, "Strong fit": 20, "Good fit": 15, "Service & consulting": 10}
+REGION_POINTS = {"Bengaluru": 15, "Rest of India": 8, "Dubai & Gulf": 6, "Rest of the world": 3}
+
+
+def score(j, now):
+    """Freshness first, then company tier, location and fit to Aamir's profile."""
+    pts = 0
+    if j.get("posted"):
+        h = (now - j["posted"]).total_seconds() / 3600
+        pts += 40 if h < 24 else 30 if h < 48 else 20 if h < 96 else 10
+    pts += TIER_POINTS.get(j["tier"], 5)
+    pts += REGION_POINTS.get(j["region"], 6)  # alerts have no location: middle score
+    if j.get("fit") or FIT_WORDS.search(j["title"]):
+        pts += 10
+    if j.get("years") is not None and 1 <= j["years"] <= 4:
+        pts += 5
+    return pts
+
+
+def top_picks(jobs, now, n=10):
+    return sorted(jobs, key=lambda j: score(j, now), reverse=True)[:n]
+
+
+def match_alert_companies(alerts, companies):
+    """LinkedIn titles often read 'Product Designer II, Razorpay': pull out the company."""
+    by_name = {c["company"].lower(): c for c in companies}
+    for j in alerts:
+        if ", " not in j["title"]:
+            continue
+        title, comp = j["title"].rsplit(", ", 1)
+        if not comp or len(comp) > 60:
+            continue
+        j["title"], j["company"] = title, comp
+        hit = by_name.get(comp.lower()) or next(
+            (c for k, c in by_name.items() if comp.lower().startswith(k + " ")), None)
+        if hit:
+            j["tier"], j["company"] = hit["tier"], hit["company"]
+    return alerts
+
+
 # ---------------------------------------------------------------- digest email
 
 
-def render(board_jobs, google_jobs, alert_jobs, notes, since):
+def render(board_jobs, google_jobs, alert_jobs, notes, since, now=None):
     def row(j, show_company=True):
         comp = f"<b>{html.escape(j['company'])}</b> · " if show_company and j["company"] else ""
         loc = f" <span style='color:#6b7280'>· {html.escape(j['location'])}</span>" if j["location"] else ""
@@ -436,8 +494,21 @@ def render(board_jobs, google_jobs, alert_jobs, notes, since):
            f"<h2 style='margin:0 0 4px'>Your job digest · {datetime.now(timezone.utc) + timedelta(hours=5, minutes=30):%a %d %b}</h2>",
            f"<p style='color:#6b7280;margin:0 0 16px'>{total} new roles posted since {since + timedelta(hours=5, minutes=30):%d %b, %H:%M} IST</p>"]
 
+    now = now or datetime.now(timezone.utc)
+    picks = top_picks(board_jobs + google_jobs + alert_jobs, now)
+    if picks:
+        out.append("<h3 style='border-bottom:2px solid #111827;padding-bottom:4px'>Top 10 for you</h3><ol style='padding-left:20px'>")
+        for j in picks:
+            tag = f" <span style='color:#6b7280;font-size:12px'>({j['tier']})</span>" if j["tier"] != "Not on your list" else ""
+            out.append(row(j).replace("<li style='margin:6px 0'>", "<li style='margin:6px 0'>", 1).replace("</li>", tag + "</li>"))
+        out.append("</ol>")
+    shown = {j["url"] for j in picks}
+    board_jobs = [j for j in board_jobs if j["url"] not in shown]
+    google_jobs = [j for j in google_jobs if j["url"] not in shown]
+    alert_jobs = [j for j in alert_jobs if j["url"] not in shown]
+
     target = board_jobs + [j for j in google_jobs if j["tier"] != "Not on your list"]
-    out.append("<h3 style='border-bottom:2px solid #6d28d9;padding-bottom:4px'>At companies on your list</h3>")
+    out.append("<h3 style='border-bottom:2px solid #6d28d9;padding-bottom:4px'>More at companies on your list</h3>")
     if not target:
         out.append("<p style='color:#6b7280'>No new matching roles today.</p>")
     for region in REGION_ORDER:
@@ -459,7 +530,7 @@ def render(board_jobs, google_jobs, alert_jobs, notes, since):
         out.append("</ul>")
 
     if alert_jobs:
-        out.append("<h3 style='border-bottom:2px solid #0d9488;padding-bottom:4px'>From your LinkedIn & Naukri alerts</h3>")
+        out.append("<h3 style='border-bottom:2px solid #0d9488;padding-bottom:4px'>More from your LinkedIn & Naukri alerts</h3>")
         for source in ("LinkedIn", "Naukri"):
             items = [j for j in alert_jobs if j["source"] == source]
             if items:
@@ -504,23 +575,30 @@ def write_page(jobs, now):
                 f"<div class='title'>{html.escape(j['title'])}</div><div class='meta'>{meta}</div></a>")
 
     key = lambda j: j.get("posted") or datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+    picks = top_picks(jobs, now)
+    shown = {j["url"] for j in picks}
+    sections = []
+    if picks:
+        ranked = "".join(card(j).replace("<div class='top'>", f"<div class='top'><span class='rank'>{i}</span>", 1)
+                         for i, j in enumerate(picks, 1))
+        sections.append(f"<section class='picks'><h2>Top 10 for you</h2><p class='why'>Ranked by how fresh the post is, then dream companies, Bengaluru, and B2B or AI work that fits your experience.</p><div class='grid'>{ranked}</div></section>")
+    jobs = [j for j in jobs if j["url"] not in shown]
     target = [j for j in jobs if j["tier"] != "Not on your list"]
     others = [j for j in jobs if j["tier"] == "Not on your list" and j["source"] == "Google Jobs"]
-    alerts = [j for j in jobs if j["source"] in ("LinkedIn", "Naukri")]
-
-    sections = []
+    alerts = [j for j in jobs if j["source"] in ("LinkedIn", "Naukri") and j["tier"] == "Not on your list"]
     for tier in TIER_ORDER[:-1]:
         items = sorted((j for j in target if j["tier"] == tier), key=key, reverse=True)
         if items:
             sections.append(f"<section><h2>{tier}<span class='count'>{len(items)}</span></h2>"
                             f"<div class='grid'>{''.join(card(j) for j in items)}</div></section>")
     if not target:
-        sections.append("<section><h2>Your target list</h2><p class='empty'>No new roles at your target companies this week.</p></section>")
+        sections.append("<section><h2>More at companies on your list</h2><p class='empty'>No other roles at your target companies this week.</p></section>")
     if others:
         sections.append(f"<section><h2>Other companies<span class='count'>{len(others)}</span></h2>"
                         f"<div class='grid'>{''.join(card(j) for j in sorted(others, key=key, reverse=True))}</div></section>")
     if alerts:
-        sections.append(f"<section data-alerts><h2>LinkedIn &amp; Naukri alerts<span class='count'>{len(alerts)}</span></h2>"
+        sections.append(f"<section data-alerts><h2>More from LinkedIn &amp; Naukri<span class='count'>{len(alerts)}</span></h2>"
                         f"<div class='grid'>{''.join(card(j) for j in sorted(alerts, key=key, reverse=True))}</div></section>")
 
     filters = ["All"] + REGION_ORDER + ["Alerts"]
@@ -548,7 +626,9 @@ h2{{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--mut
 .top{{display:flex;justify-content:space-between;align-items:center;min-height:20px}}
 .co{{font-weight:600;font-size:14px}}.new{{font-size:11px;font-weight:600;color:#166534;background:#dcfce7;padding:2px 8px;border-radius:999px}}
 .title{{font-size:15px;font-weight:500;margin:6px 0;color:#1d4ed8}}.meta{{font-size:12px;color:var(--muted)}}
-.empty{{color:var(--muted)}}footer{{color:#9ca3af;font-size:12px;margin-top:48px}}
+.empty{{color:var(--muted)}}
+.picks .job{{border-color:#ddd6fe}}.rank{{font:600 12px Inter,sans-serif;color:#fff;background:var(--accent);border-radius:999px;min-width:22px;height:22px;display:inline-flex;align-items:center;justify-content:center;margin-right:8px}}
+.top{{justify-content:flex-start!important}}.top .new{{margin-left:auto}}.why{{color:var(--muted);font-size:13px;margin:-4px 0 14px}}footer{{color:#9ca3af;font-size:12px;margin-top:48px}}
 </style></head><body><main>
 <h1>Aamir's job board</h1>
 <p class="sub">Product and UX designer roles from the past week · updated {ist:%a %d %b, %H:%M} IST</p>
@@ -586,6 +666,7 @@ def main():
     board_all, coverage = search_company_boards(companies, page_since)
     google_jobs, gnote = search_google_jobs(companies, os.environ.get("SERPAPI_KEY", "").strip())
     alert_all, anote = read_alert_emails(address, password, page_since)
+    match_alert_companies(alert_all, companies)
     write_page(board_all + google_jobs + alert_all, now)
     recent = lambda j: j.get("posted") and j["posted"] >= since
     board_jobs = [j for j in board_all if recent(j)]
@@ -597,7 +678,7 @@ def main():
 
     notes = [f"Checked the job boards of {len(coverage)} of {len(companies)} companies on your list "
              f"(the rest use their own career sites).", gnote, anote]
-    total, body = render(board_jobs, google_jobs, alert_jobs, notes, since)
+    total, body = render(board_jobs, google_jobs, alert_jobs, notes, since, now)
 
     print(f"Finished in {time.time() - t0:.0f}s. {total} roles found.")
     print("Designer roles seen on job boards:", STATS)

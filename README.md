@@ -8,6 +8,12 @@ Every day at 9:00 AM India time, this emails me one digest of new product and UX
 2. **Google Jobs** (optional). Turns on when a `SERPAPI_KEY` secret is added; the free SerpApi plan is enough for the two searches a day it runs.
 3. **LinkedIn and Naukri alert emails** already in my Gmail. Set up job alerts on both sites and the digest picks them up.
 
+## Repeats and applied jobs
+
+- The same job from different sites (company board, Google Jobs, LinkedIn, Naukri) shows once, with "also on" listing the other sites.
+- The agent keeps a list of jobs it has already shown (`seen.json` on the page). The email only carries jobs it hasn't shown before. The page keeps the past week, and the green New tag marks jobs first found today.
+- Tap **Applied?** on any card to tick it. Ticked jobs move to an Applied section at the bottom and drop out of the Top 10. Ticks are saved in that browser only.
+
 ## What counts as a match
 
 The digest and the page open with a **Top 10 for you**, ranked by how fresh the post is, then dream companies, Bengaluru, and B2B or AI work.

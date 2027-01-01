@@ -513,6 +513,65 @@ def match_alert_companies(alerts, companies):
     return alerts
 
 
+# ---------------------------------------------------------------- repeats and the seen memory
+
+PAGE_URL = "https://imdaamir.github.io/job-hunt-agent/"
+SOURCE_RANK = {"Job board": 0, "Google Jobs": 1, "Naukri": 2, "LinkedIn": 3}
+
+
+def job_key(j):
+    """Same company + same title = same job, whichever site it came from."""
+    norm = lambda t: re.sub(r"[^a-z0-9]+", " ", (t or "").lower()).strip()
+    title = re.sub(r"\s*\(.*?\)|\s+-\s+.*$", "", j["title"])  # drop '(Remote)', '- Bengaluru' etc.
+    if j.get("company"):
+        return norm(j["company"]) + "|" + norm(title)
+    return "url|" + (j.get("url") or norm(title))
+
+
+def merge_repeats(jobs):
+    """Keep one card per job. Prefer the company's own board, then Google, then the alerts."""
+    best = {}
+    for j in jobs:
+        k = j["key"] = job_key(j)
+        rank = SOURCE_RANK.get(j["source"], 0 if j["source"] not in SOURCE_RANK else 9)
+        old = best.get(k)
+        if old is None:
+            j["also"] = []
+            best[k] = j
+        else:
+            if rank < SOURCE_RANK.get(old["source"], 0):
+                j["also"] = old["also"] + [old["source"]]
+                best[k] = j
+            elif j["source"] != old["source"] and j["source"] not in old["also"]:
+                old["also"].append(j["source"])
+            if j.get("posted") and (not best[k].get("posted") or j["posted"] < best[k]["posted"]):
+                best[k]["posted"] = j["posted"]  # keep the earliest posting date
+    return list(best.values())
+
+
+def load_seen():
+    """Jobs already shown on earlier days, read back from the live page."""
+    try:
+        r = requests.get(PAGE_URL + "seen.json", timeout=20)
+        if r.ok:
+            return {k: parse_time(v) for k, v in r.json().items() if parse_time(v)}
+    except Exception as e:
+        print("Could not read the seen list:", e)
+    return {}
+
+
+def save_seen(seen, jobs, now):
+    out = dict(seen)
+    for j in jobs:
+        out.setdefault(j["key"], now)
+    cutoff = now - timedelta(days=45)
+    out = {k: v for k, v in out.items() if v >= cutoff}
+    os.makedirs(os.path.join(HERE, "site"), exist_ok=True)
+    with open(os.path.join(HERE, "site", "seen.json"), "w", encoding="utf-8") as f:
+        json.dump({k: v.isoformat() for k, v in out.items()}, f)
+    return out
+
+
 # ---------------------------------------------------------------- digest email
 
 
@@ -600,25 +659,27 @@ def write_page(jobs, now):
         return "today" if h < 24 else ("yesterday" if h < 48 else f"{int(h // 24)} days ago")
 
     def card(j):
-        new = j.get("posted") and (now - j["posted"]).total_seconds() < 26 * 3600
+        new = (now - j["first_seen"]).total_seconds() < 20 * 3600
         region = j["region"] or "Alerts"
         comp = f"<span class='co'>{html.escape(j['company'])}</span>" if j["company"] else ""
         unchecked = "years not checked" if j["source"] == "LinkedIn" else ""
-        meta = " · ".join(x for x in [html.escape(j["location"]), ago(j.get("posted")), j["source"], unchecked] if x)
-        return (f"<a class='job' data-region='{html.escape(region)}' href='{html.escape(j['url'])}' target='_blank' rel='noopener'>"
-                f"<div class='top'>{comp}{'<span class=new>New</span>' if new else ''}</div>"
+        src = j["source"] + (" (also on " + ", ".join(j["also"]) + ")" if j.get("also") else "")
+        meta = " · ".join(x for x in [html.escape(j["location"]), ago(j.get("posted")), html.escape(src), unchecked] if x)
+        return (f"<a class='job' data-key='{html.escape(j['key'], quote=True)}' data-region='{html.escape(region)}' href='{html.escape(j['url'])}' target='_blank' rel='noopener'>"
+                f"<div class='top'>{comp}{'<span class=new>New</span>' if new else ''}"
+                f"<button class='ap' type='button' title='Mark as applied'>Applied?</button></div>"
                 f"<div class='title'>{html.escape(j['title'])}</div><div class='meta'>{meta}</div></a>")
 
     key = lambda j: j.get("posted") or datetime(1970, 1, 1, tzinfo=timezone.utc)
 
-    picks = top_picks(jobs, now)
-    shown = {j["url"] for j in picks}
+    picks = top_picks(jobs, now, n=20)  # extra picks stand in for ones you've applied to
+    shown = {j["key"] for j in picks}
     sections = []
     if picks:
         ranked = "".join(card(j).replace("<div class='top'>", f"<div class='top'><span class='rank'>{i}</span>", 1)
                          for i, j in enumerate(picks, 1))
         sections.append(f"<section class='picks'><h2>Top 10 for you</h2><p class='why'>Ranked by how fresh the post is, then dream companies, Bengaluru, and B2B or AI work that fits your experience.</p><div class='grid'>{ranked}</div></section>")
-    jobs = [j for j in jobs if j["url"] not in shown]
+    jobs = [j for j in jobs if j["key"] not in shown]
     target = [j for j in jobs if j["tier"] != "Not on your list"]
     others = [j for j in jobs if j["tier"] == "Not on your list" and j["source"] == "Google Jobs"]
     alerts = [j for j in jobs if j["source"] in ("LinkedIn", "Naukri") and j["tier"] == "Not on your list"]
@@ -663,14 +724,36 @@ h2{{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--mut
 .title{{font-size:15px;font-weight:500;margin:6px 0;color:#1d4ed8}}.meta{{font-size:12px;color:var(--muted)}}
 .empty{{color:var(--muted)}}
 .picks .job{{border-color:#ddd6fe}}.rank{{font:600 12px Inter,sans-serif;color:#fff;background:var(--accent);border-radius:999px;min-width:22px;height:22px;display:inline-flex;align-items:center;justify-content:center;margin-right:8px}}
-.top{{justify-content:flex-start!important}}.top .new{{margin-left:auto}}.why{{color:var(--muted);font-size:13px;margin:-4px 0 14px}}footer{{color:#9ca3af;font-size:12px;margin-top:48px}}
+.top{{justify-content:flex-start!important;gap:8px}}.top .new{{margin-left:auto}}
+.ap{{font:500 12px Inter,sans-serif;border:1px solid var(--line);background:#fff;color:var(--muted);padding:4px 10px;border-radius:999px;cursor:pointer;margin-left:auto}}.new+.ap{{margin-left:0}}
+.ap:hover{{border-color:var(--ink);color:var(--ink)}}.job.done{{opacity:.55}}.job.done .ap{{background:#dcfce7;border-color:#86efac;color:#166534}}.job.done .title{{text-decoration:line-through}}.job.done .rank{{display:none}}.why{{color:var(--muted);font-size:13px;margin:-4px 0 14px}}footer{{color:#9ca3af;font-size:12px;margin-top:48px}}
 </style></head><body><main>
 <h1>Aamir's job board</h1>
 <p class="sub">Product and UX designer roles from the past week · updated {ist:%a %d %b, %H:%M} IST</p>
 <div class="chips">{chips}</div>
 {''.join(sections)}
-<footer>Updated every morning at 9 AM India time.</footer>
+<section id="applied" hidden><h2>Applied<span class='count' id="apcount">0</span></h2><div class='grid'></div></section>
+<footer>Ticks for "Applied" are saved in this browser only. Updated every morning at 9 AM India time.</footer>
 </main><script>
+let applied={{}};try{{applied=JSON.parse(localStorage.getItem('applied')||'{{}}')}}catch(e){{}}
+const save=()=>{{try{{localStorage.setItem('applied',JSON.stringify(applied))}}catch(e){{}}}};
+const homes=new Map();document.querySelectorAll('.job').forEach(j=>homes.set(j,j.parentNode));
+function layout(){{
+  const box=document.querySelector('#applied .grid');let n=0;
+  document.querySelectorAll('.job').forEach(j=>{{
+    const done=!!applied[j.dataset.key];j.classList.toggle('done',done);
+    j.querySelector('.ap').textContent=done?'\u2713 Applied':'Applied?';
+    if(done){{box.appendChild(j);n++}}else if(j.parentNode===box)homes.get(j).appendChild(j);
+  }});
+  document.getElementById('applied').hidden=!n;document.getElementById('apcount').textContent=n;
+  const picks=document.querySelector('.picks .grid');
+  if(picks){{[...picks.children].sort((a,b)=>+a.dataset.r-+b.dataset.r).forEach((j,i)=>{{picks.appendChild(j);j.style.display=i<10?'':'none';const r=j.querySelector('.rank');if(r)r.textContent=i+1}})}}
+  document.querySelectorAll('section').forEach(s=>{{if(s.id!=='applied'&&!s.classList.contains('picks')){{const c=s.querySelector('.count');if(c)c.textContent=s.querySelectorAll('.job').length}}}});
+}}
+document.querySelectorAll('.picks .job').forEach((j,i)=>j.dataset.r=i);
+document.querySelectorAll('.ap').forEach(b=>b.onclick=e=>{{e.preventDefault();e.stopPropagation();
+  const k=b.closest('.job').dataset.key;if(applied[k])delete applied[k];else applied[k]=Date.now();save();layout()}});
+layout();
 document.querySelectorAll('.chips button').forEach(b=>b.onclick=()=>{{
   document.querySelectorAll('.chips button').forEach(x=>x.classList.toggle('on',x===b));
   const f=b.dataset.f;
@@ -702,14 +785,22 @@ def main():
     google_jobs, gnote = search_google_jobs(companies, os.environ.get("SERPAPI_KEY", "").strip())
     alert_all, anote = read_alert_emails(address, password, page_since)
     match_alert_companies(alert_all, companies)
-    write_page(board_all + google_jobs + alert_all, now)
-    recent = lambda j: j.get("posted") and j["posted"] >= since
-    board_jobs = [j for j in board_all if recent(j)]
-    alert_jobs = [j for j in alert_all if recent(j)]
+    for j in board_all:
+        j.setdefault("source", "Job board")
 
-    # drop Google results that duplicate a board result
-    seen = {(j["company"].lower(), j["title"].lower()) for j in board_jobs}
-    google_jobs = [j for j in google_jobs if (j["company"].lower(), j["title"].lower()) not in seen]
+    everything = merge_repeats(board_all + google_jobs + alert_all)
+    seen_before = load_seen()
+    first_seen = save_seen(seen_before, everything, now)
+    for j in everything:
+        j["first_seen"] = first_seen[j["key"]]
+    print(f"{len(everything)} roles after merging repeats; {sum(j['key'] in seen_before for j in everything)} were seen on earlier days.")
+    write_page(everything, now)
+
+    # the email only carries roles it hasn't shown before
+    fresh = [j for j in everything if j["key"] not in seen_before and j.get("posted") and j["posted"] >= since]
+    board_jobs = [j for j in fresh if j["source"] not in ("Google Jobs", "LinkedIn", "Naukri")]
+    google_jobs = [j for j in fresh if j["source"] == "Google Jobs"]
+    alert_jobs = [j for j in fresh if j["source"] in ("LinkedIn", "Naukri")]
 
     notes = [f"Checked the job boards of {len(coverage)} of {len(companies)} companies on your list "
              f"(the rest use their own career sites).", gnote, anote]

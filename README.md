@@ -15,7 +15,7 @@ The digest and the page open with a **Top 10 for you**, ranked by how fresh the 
 
 - Titles: product designer, UX designer, UI/UX designer, interaction designer, experience designer, including senior roles.
 - Dropped: lead, principal, staff, manager, director, head, intern, and graphic, motion, brand or other non-product design roles.
-- Experience: roles asking for 4 or more years (for example "4-6 years") are dropped. Alert emails rarely show experience, so senior titles from LinkedIn and Naukri alerts are skipped.
+- Experience: 1 to 4 years. "2-4", "3-5" and "4+" pass; "4-6", "5+" and "8+" are dropped. Senior titles are kept when the years fit. LinkedIn alert emails don't show years, so those roles are marked "years not checked" and ranked lower.
 - Location: Bengaluru first, then the rest of India, then the Gulf. Roles elsewhere in the world only for companies on the "Rest of the world" tab.
 - Only roles posted since the last daily run.
 

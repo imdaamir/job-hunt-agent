@@ -60,9 +60,8 @@ TITLE_EXCLUDE = re.compile(
     r"engineer|developer|researcher|research)\b",
     re.I,
 )
-SENIOR = re.compile(r"\b(senior|sr\.?)\b", re.I)
 YRS_NEAR = re.compile(r"\d{1,2}\s*(?:-|–|to)\s*\d{1,2}\s*(?:yrs|years)", re.I)
-MAX_MIN_YEARS = 3  # drop roles that ask for 4+ years (e.g. "4-6 years")
+MAX_MIN_YEARS = 4
 
 YEARS = re.compile(
     r"(\d{1,2})\s*(?:\+|plus)?\s*(?:-|–|to)?\s*(\d{1,2})?\s*\+?\s*(?:years|yrs)", re.I
@@ -111,9 +110,28 @@ def min_years(text):
     return min(found) if found else None
 
 
+def year_range(text):
+    """(min, max) of the lowest experience range mentioned, e.g. '4-6 years' -> (4, 6)."""
+    best = None
+    for m in YEARS.finditer(text or ""):
+        lo = int(m.group(1))
+        hi = int(m.group(2)) if m.group(2) else None
+        if 0 < lo <= 20 and (best is None or lo < best[0]):
+            best = (lo, hi)
+    return best
+
+
 def experience_ok(text):
-    y = min_years(text)
-    return y is None or y <= MAX_MIN_YEARS
+    """Keep roles that fit 1 to 4 years: '2-4', '3-5', '4+' pass; '4-6', '5+', '8+' are dropped."""
+    r = year_range(text)
+    if r is None:
+        return True
+    lo, hi = r
+    if lo > 4:
+        return False
+    if lo == 4 and hi is not None and hi > 5:
+        return False
+    return True
 
 
 def strip_html(s):
@@ -413,9 +431,6 @@ def read_alert_emails(address, password, since):
                     m = pattern.search(href or "")
                     if not m or not title_ok(text):
                         continue
-                    # alert emails rarely show experience, so senior titles can't be checked: skip them
-                    if SENIOR.search(text):
-                        continue
                     # Naukri alerts print experience (e.g. "4-6 Yrs") next to each job
                     pos = body.find(href)
                     nearby = strip_html(body[pos:pos + 1500]) if pos >= 0 else ""
@@ -453,7 +468,7 @@ def score(j, now):
     pts += REGION_POINTS.get(j["region"], 6)  # alerts have no location: middle score
     if j.get("fit") or FIT_WORDS.search(j["title"]):
         pts += 10
-    if j.get("years") is not None and 1 <= j["years"] <= 3:
+    if j.get("years") is not None and 1 <= j["years"] <= 4:
         pts += 5
     if j["source"] == "LinkedIn":
         pts -= 15  # experience can't be checked from the alert email, so rank these lower

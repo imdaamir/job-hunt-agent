@@ -225,10 +225,14 @@ def from_ashby(slug):
     return jobs
 
 
-def from_smartrecruiters(slug):
+def from_smartrecruiters(slug, name=""):
     data = get_json(f"https://api.smartrecruiters.com/v1/companies/{slug}/postings?limit=100")
     if not data or not data.get("content"):
         return None
+    first = (re.findall(r"[a-z0-9]+", name.lower()) or [""])[0]
+    owners = {((j.get("company") or {}).get("name") or "").lower() for j in data["content"]}
+    if first and not any(first in o for o in owners):
+        return None  # board belongs to some other company
     jobs = []
     for j in data["content"]:
         loc = j.get("location") or {}
@@ -250,31 +254,43 @@ def jobs_for_company(company):
     """Try each board and slug; return (board, slug, jobs) for the first that answers."""
     for slug in slug_candidates(company["company"]):
         for board, fn in BOARDS:
-            jobs = fn(slug)
+            jobs = fn(slug, company["company"]) if fn is from_smartrecruiters else fn(slug)
             if jobs:  # a board that answers with at least one job
                 return board, slug, jobs
     return None, None, []
 
 
+STATS = {"title match": 0, "too old": 0, "asks 5+ years": 0, "outside your locations": 0}
+
+
 def search_company_boards(companies, since):
-    found, coverage = [], []
+    found, coverage, seen_urls = [], [], set()
     with ThreadPoolExecutor(max_workers=24) as pool:
         results = list(pool.map(jobs_for_company, companies))
+    done = set()
     for company, (board, slug, jobs) in zip(companies, results):
+        if board and (board, slug) in done:
+            continue
         if board:
+            done.add((board, slug))
             coverage.append(f"{company['company']} -> {board}/{slug} ({len(jobs)} open roles)")
         for j in jobs:
-            if not title_ok(j["title"]):
+            if not title_ok(j["title"]) or j["url"] in seen_urls:
                 continue
+            seen_urls.add(j["url"])
+            STATS["title match"] += 1
             if not j["posted"] or j["posted"] < since:
+                STATS["too old"] += 1
                 continue
             if not experience_ok(j["text"]):
+                STATS["asks 5+ years"] += 1
                 continue
             region = region_of(j["location"])
             allowed = {"Bengaluru", "Rest of India", "Dubai & Gulf"}
             if company["region"] == "Rest of the world":
                 allowed.add("Rest of the world")
             if region not in allowed:
+                STATS["outside your locations"] += 1
                 continue
             found.append({
                 "company": company["company"], "tier": company["tier"],
@@ -482,6 +498,7 @@ def main():
     total, body = render(board_jobs, google_jobs, alert_jobs, notes, since)
 
     print(f"Finished in {time.time() - t0:.0f}s. {total} roles found.")
+    print("Designer roles seen on job boards:", STATS)
     print("Companies found on job boards:")
     print("\n".join("  " + c for c in sorted(coverage)))
 

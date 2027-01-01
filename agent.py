@@ -336,6 +336,16 @@ GOOGLE_QUERIES = [
 ]
 
 
+def posted_ago(text):
+    """'5 hours ago' / '2 days ago' / '30+ days ago' -> a date."""
+    m = re.search(r"(\d+)\+?\s*(minute|hour|day|week|month)", text or "", re.I)
+    if not m:
+        return None
+    n, unit = int(m.group(1)), m.group(2).lower()
+    hours = {"minute": n / 60, "hour": n, "day": n * 24, "week": n * 168, "month": n * 720}[unit]
+    return datetime.now(timezone.utc) - timedelta(hours=hours)
+
+
 def search_google_jobs(companies, key):
     if not key:
         return [], "Google Jobs search is off (no SERPAPI_KEY)."
@@ -345,15 +355,22 @@ def search_google_jobs(companies, key):
         try:
             r = requests.get("https://serpapi.com/search.json", params={
                 "engine": "google_jobs", "q": q, "location": where,
-                "chips": "date_posted:today", "hl": "en", "api_key": key,
+                "hl": "en", "api_key": key,
             }, timeout=30)
             data = r.json()
+            if data.get("error"):
+                print(f"Google Jobs ({where}): {data['error']}")
+            else:
+                print(f"Google Jobs ({where}): {len(data.get('jobs_results', []))} results")
         except Exception as e:
             print("Google Jobs search failed:", e)
             continue
         for j in data.get("jobs_results", []):
             title, comp = j.get("title", ""), j.get("company_name", "")
             if not title_ok(title) or not experience_ok(j.get("description", "")):
+                continue
+            posted = posted_ago(((j.get("detected_extensions") or {}).get("posted_at")) or "")
+            if posted is None or posted < datetime.now(timezone.utc) - timedelta(days=7):
                 continue
             match = names.get(comp.lower())
             link = ""
@@ -365,7 +382,7 @@ def search_google_jobs(companies, key):
                 "company": comp, "tier": match["tier"] if match else "Not on your list",
                 "region": region_of(j.get("location", "")), "title": title,
                 "location": j.get("location", ""), "url": link or j.get("share_link", ""),
-                "source": "Google Jobs", "posted": datetime.now(timezone.utc),
+                "source": "Google Jobs", "posted": posted,
             })
     return found, f"Google Jobs search ran {len(GOOGLE_QUERIES)} searches."
 

@@ -453,8 +453,10 @@ def score(j, now):
     pts += REGION_POINTS.get(j["region"], 6)  # alerts have no location: middle score
     if j.get("fit") or FIT_WORDS.search(j["title"]):
         pts += 10
-    if j.get("years") is not None and 1 <= j["years"] <= 4:
+    if j.get("years") is not None and 1 <= j["years"] <= 3:
         pts += 5
+    if j["source"] == "LinkedIn":
+        pts -= 15  # experience can't be checked from the alert email, so rank these lower
     return pts
 
 
@@ -569,7 +571,8 @@ def write_page(jobs, now):
         new = j.get("posted") and (now - j["posted"]).total_seconds() < 26 * 3600
         region = j["region"] or "Alerts"
         comp = f"<span class='co'>{html.escape(j['company'])}</span>" if j["company"] else ""
-        meta = " · ".join(x for x in [html.escape(j["location"]), ago(j.get("posted")), j["source"]] if x)
+        unchecked = "years not checked" if j["source"] == "LinkedIn" else ""
+        meta = " · ".join(x for x in [html.escape(j["location"]), ago(j.get("posted")), j["source"], unchecked] if x)
         return (f"<a class='job' data-region='{html.escape(region)}' href='{html.escape(j['url'])}' target='_blank' rel='noopener'>"
                 f"<div class='top'>{comp}{'<span class=new>New</span>' if new else ''}</div>"
                 f"<div class='title'>{html.escape(j['title'])}</div><div class='meta'>{meta}</div></a>")

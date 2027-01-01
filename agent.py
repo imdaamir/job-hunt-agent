@@ -1,0 +1,502 @@
+"""
+Aamir's job hunt agent.
+
+Every run it:
+  1. Checks the job boards (Greenhouse, Lever, Ashby, SmartRecruiters) of every
+     company in companies.csv for new product / UX designer roles.
+  2. Optionally searches Google Jobs (needs a free SerpApi key) for roles at
+     companies that are not on the list.
+  3. Reads the LinkedIn and Naukri job-alert emails in your Gmail from the same period.
+  4. Sends one digest email, grouped by location and tier.
+
+Settings come from environment variables (GitHub secrets):
+  GMAIL_ADDRESS        your Gmail address (sender, and where alerts are read from)
+  GMAIL_APP_PASSWORD   the 16-letter Gmail app password
+  TO_EMAIL             optional, where to send the digest (defaults to GMAIL_ADDRESS)
+  SERPAPI_KEY          optional, turns on the Google Jobs search
+  LOOKBACK_DAYS        optional, how many days back to look (default: about 1 day)
+  DRY_RUN              optional, "1" = print the digest instead of emailing it
+"""
+
+import csv
+import email
+import html
+import imaplib
+import os
+import re
+import smtplib
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from email.header import decode_header, make_header
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+from html.parser import HTMLParser
+
+import requests
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+UA = {"User-Agent": "Mozilla/5.0 (job-hunt-agent; personal use)"}
+TIMEOUT = 15
+
+# ---------------------------------------------------------------- screening rules
+
+TITLE_INCLUDE = re.compile(
+    r"(product|ux|ui\s*/\s*ux|ui\s*&\s*ux|ux\s*/\s*ui|ui|user experience|interaction|experience|ai)"
+    r"[\s\-/&]*design(er)?\b",
+    re.I,
+)
+TITLE_EXCLUDE = re.compile(
+    r"\b(lead|principal|staff|director|head|manager|vp|vice president|chief|intern|internship|"
+    r"graphic|motion|industrial|interior|fashion|hardware|mechanical|instructional|"
+    r"brand|marketing|content|communication|game|level|sound|textile|packaging|"
+    r"engineer|developer|researcher|research)\b",
+    re.I,
+)
+MAX_MIN_YEARS = 4  # drop roles whose minimum experience is 5+ years
+
+YEARS = re.compile(
+    r"(\d{1,2})\s*(?:\+|plus)?\s*(?:-|–|to)?\s*(\d{1,2})?\s*\+?\s*(?:years|yrs)", re.I
+)
+
+REGION_ORDER = ["Bengaluru", "Rest of India", "Dubai & Gulf", "Rest of the world"]
+TIER_ORDER = ["Dream", "Strong fit", "Good fit", "Service & consulting", "Not on your list"]
+
+BLR = re.compile(r"bengaluru|bangalore", re.I)
+INDIA = re.compile(
+    r"india|hyderabad|pune|chennai|mumbai|gurugram|gurgaon|noida|delhi|kolkata|ahmedabad|"
+    r"jaipur|kochi|coimbatore|thane|navi mumbai|trivandrum|thiruvananthapuram",
+    re.I,
+)
+GULF = re.compile(
+    r"dubai|abu dhabi|sharjah|uae|united arab emirates|riyadh|jeddah|saudi|ksa|dammam|"
+    r"doha|qatar|bahrain|manama|kuwait|oman|muscat",
+    re.I,
+)
+
+
+def region_of(location):
+    loc = location or ""
+    if BLR.search(loc):
+        return "Bengaluru"
+    if INDIA.search(loc):
+        return "Rest of India"
+    if GULF.search(loc):
+        return "Dubai & Gulf"
+    return "Rest of the world"
+
+
+def title_ok(title):
+    return bool(TITLE_INCLUDE.search(title or "")) and not TITLE_EXCLUDE.search(title or "")
+
+
+def min_years(text):
+    """Smallest 'N years' requirement mentioned in the text, or None."""
+    if not text:
+        return None
+    found = []
+    for m in YEARS.finditer(text):
+        n = int(m.group(1))
+        if 0 < n <= 20:
+            found.append(n)
+    return min(found) if found else None
+
+
+def experience_ok(text):
+    y = min_years(text)
+    return y is None or y <= MAX_MIN_YEARS
+
+
+def strip_html(s):
+    s = html.unescape(s or "")
+    s = re.sub(r"<[^>]+>", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+# ---------------------------------------------------------------- company list
+
+
+def load_companies():
+    with open(os.path.join(HERE, "companies.csv"), newline="", encoding="utf-8") as f:
+        return list(csv.DictReader(f))
+
+
+SUFFIXES = re.compile(
+    r"\b(inc|ltd|limited|technologies|technology|labs|group|systems|software|global|"
+    r"india|corp|corporation|co|company|hq|app|io|ai)\b",
+    re.I,
+)
+
+
+def slug_candidates(name):
+    base = re.sub(r"\(.*?\)", "", name)  # drop "(VMware)" etc.
+    base = base.replace("&", "and").strip()
+    words = re.findall(r"[a-z0-9]+", base.lower())
+    if not words:
+        return []
+    cands = ["".join(words), "-".join(words)]
+    trimmed = [w for w in words if not SUFFIXES.fullmatch(w)]
+    if trimmed and trimmed != words:
+        cands += ["".join(trimmed), "-".join(trimmed)]
+    # a bracketed short name, e.g. "Fynd (Jio)" -> "fynd"; "(AWS)" is skipped as too generic
+    out = []
+    for c in cands:
+        if len(c) >= 3 and c not in out:
+            out.append(c)
+    return out
+
+
+# ---------------------------------------------------------------- job boards
+
+
+def get_json(url):
+    try:
+        r = requests.get(url, headers=UA, timeout=TIMEOUT)
+        if r.status_code == 200:
+            return r.json()
+    except Exception:
+        pass
+    return None
+
+
+def parse_time(value):
+    if value is None:
+        return None
+    try:
+        if isinstance(value, (int, float)):  # Lever uses milliseconds
+            return datetime.fromtimestamp(value / 1000, tz=timezone.utc)
+        v = str(value).replace("Z", "+00:00")
+        dt = datetime.fromisoformat(v)
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        return None
+
+
+def from_greenhouse(slug):
+    data = get_json(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=true")
+    if not data or "jobs" not in data:
+        return None
+    jobs = []
+    for j in data["jobs"]:
+        jobs.append({
+            "title": j.get("title", ""),
+            "location": (j.get("location") or {}).get("name", ""),
+            "url": j.get("absolute_url", ""),
+            "posted": parse_time(j.get("first_published") or j.get("updated_at")),
+            "text": strip_html(j.get("content", "")),
+        })
+    return jobs
+
+
+def from_lever(slug):
+    data = get_json(f"https://api.lever.co/v0/postings/{slug}?mode=json")
+    if not isinstance(data, list):
+        return None
+    jobs = []
+    for j in data:
+        cats = j.get("categories") or {}
+        jobs.append({
+            "title": j.get("text", ""),
+            "location": cats.get("location") or ", ".join(cats.get("allLocations") or []),
+            "url": j.get("hostedUrl", ""),
+            "posted": parse_time(j.get("createdAt")),
+            "text": j.get("descriptionPlain", "") + " " + " ".join(
+                strip_html(x.get("content", "")) for x in (j.get("lists") or [])),
+        })
+    return jobs
+
+
+def from_ashby(slug):
+    data = get_json(f"https://api.ashbyhq.com/posting-api/job-board/{slug}")
+    if not data or "jobs" not in data:
+        return None
+    jobs = []
+    for j in data["jobs"]:
+        loc = j.get("location", "")
+        extra = [a.get("location", "") for a in (j.get("secondaryLocations") or []) if isinstance(a, dict)]
+        jobs.append({
+            "title": j.get("title", ""),
+            "location": ", ".join([loc] + extra) if extra else loc,
+            "url": j.get("jobUrl", ""),
+            "posted": parse_time(j.get("publishedAt")),
+            "text": j.get("descriptionPlain", ""),
+        })
+    return jobs
+
+
+def from_smartrecruiters(slug):
+    data = get_json(f"https://api.smartrecruiters.com/v1/companies/{slug}/postings?limit=100")
+    if not data or not data.get("content"):
+        return None
+    jobs = []
+    for j in data["content"]:
+        loc = j.get("location") or {}
+        jobs.append({
+            "title": j.get("name", ""),
+            "location": ", ".join(x for x in [loc.get("city"), loc.get("country")] if x),
+            "url": f"https://jobs.smartrecruiters.com/{slug}/{j.get('id')}",
+            "posted": parse_time(j.get("releasedDate")),
+            "text": "",  # the list call has no description
+        })
+    return jobs
+
+
+BOARDS = [("Greenhouse", from_greenhouse), ("Lever", from_lever),
+          ("Ashby", from_ashby), ("SmartRecruiters", from_smartrecruiters)]
+
+
+def jobs_for_company(company):
+    """Try each board and slug; return (board, slug, jobs) for the first that answers."""
+    for slug in slug_candidates(company["company"]):
+        for board, fn in BOARDS:
+            jobs = fn(slug)
+            if jobs:  # a board that answers with at least one job
+                return board, slug, jobs
+    return None, None, []
+
+
+def search_company_boards(companies, since):
+    found, coverage = [], []
+    with ThreadPoolExecutor(max_workers=24) as pool:
+        results = list(pool.map(jobs_for_company, companies))
+    for company, (board, slug, jobs) in zip(companies, results):
+        if board:
+            coverage.append(f"{company['company']} -> {board}/{slug} ({len(jobs)} open roles)")
+        for j in jobs:
+            if not title_ok(j["title"]):
+                continue
+            if not j["posted"] or j["posted"] < since:
+                continue
+            if not experience_ok(j["text"]):
+                continue
+            region = region_of(j["location"])
+            allowed = {"Bengaluru", "Rest of India", "Dubai & Gulf"}
+            if company["region"] == "Rest of the world":
+                allowed.add("Rest of the world")
+            if region not in allowed:
+                continue
+            found.append({
+                "company": company["company"], "tier": company["tier"],
+                "region": region, "title": j["title"], "location": j["location"],
+                "url": j["url"], "source": board,
+            })
+    return found, coverage
+
+
+# ---------------------------------------------------------------- Google Jobs (optional)
+
+GOOGLE_QUERIES = [
+    ("product designer OR ux designer", "Bengaluru, Karnataka, India"),
+    ("product designer OR ux designer", "India"),
+]
+
+
+def search_google_jobs(companies, key):
+    if not key:
+        return [], "Google Jobs search is off (no SERPAPI_KEY)."
+    names = {c["company"].lower(): c for c in companies}
+    found = []
+    for q, where in GOOGLE_QUERIES:
+        try:
+            r = requests.get("https://serpapi.com/search.json", params={
+                "engine": "google_jobs", "q": q, "location": where,
+                "chips": "date_posted:today", "hl": "en", "api_key": key,
+            }, timeout=30)
+            data = r.json()
+        except Exception as e:
+            print("Google Jobs search failed:", e)
+            continue
+        for j in data.get("jobs_results", []):
+            title, comp = j.get("title", ""), j.get("company_name", "")
+            if not title_ok(title) or not experience_ok(j.get("description", "")):
+                continue
+            match = names.get(comp.lower())
+            link = ""
+            for opt in j.get("apply_options") or []:
+                link = opt.get("link", "")
+                if link:
+                    break
+            found.append({
+                "company": comp, "tier": match["tier"] if match else "Not on your list",
+                "region": region_of(j.get("location", "")), "title": title,
+                "location": j.get("location", ""), "url": link or j.get("share_link", ""),
+                "source": "Google Jobs",
+            })
+    return found, f"Google Jobs search ran {len(GOOGLE_QUERIES)} searches."
+
+
+# ---------------------------------------------------------------- LinkedIn / Naukri alert emails
+
+
+class LinkGrabber(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.links, self._href, self._text = [], None, []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "a":
+            self._href = dict(attrs).get("href")
+            self._text = []
+
+    def handle_data(self, data):
+        if self._href is not None:
+            self._text.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "a" and self._href:
+            text = re.sub(r"\s+", " ", " ".join(self._text)).strip()
+            self.links.append((self._href, text))
+            self._href = None
+
+
+ALERT_SOURCES = [
+    ("LinkedIn", "linkedin.com", re.compile(r"linkedin\.com/(?:comm/)?jobs/view/(\d+)")),
+    ("Naukri", "naukri.com", re.compile(r"naukri\.com/job-listings-[^\s\"'?]+")),
+]
+
+
+def read_alert_emails(address, password, since):
+    if not (address and password):
+        return [], "Alert emails were not read (no Gmail login)."
+    found, seen = [], set()
+    try:
+        box = imaplib.IMAP4_SSL("imap.gmail.com")
+        box.login(address, password)
+        box.select('"[Gmail]/All Mail"', readonly=True)
+        day = since.strftime("%d-%b-%Y")
+        for source, sender, pattern in ALERT_SOURCES:
+            status, ids = box.search(None, f'(SINCE {day} FROM "{sender}")')
+            for num in (ids[0].split() if status == "OK" else [])[-40:]:
+                _, msg_data = box.fetch(num, "(RFC822)")
+                msg = email.message_from_bytes(msg_data[0][1])
+                body = ""
+                for part in msg.walk():
+                    if part.get_content_type() == "text/html":
+                        body = part.get_payload(decode=True).decode(part.get_content_charset() or "utf-8", "ignore")
+                        break
+                grab = LinkGrabber()
+                grab.feed(body)
+                for href, text in grab.links:
+                    m = pattern.search(href or "")
+                    if not m or not title_ok(text):
+                        continue
+                    if source == "LinkedIn":
+                        url = f"https://www.linkedin.com/jobs/view/{m.group(1)}"
+                    else:
+                        url = "https://www." + m.group(0)
+                    if url in seen:
+                        continue
+                    seen.add(url)
+                    found.append({"company": "", "tier": "Not on your list", "region": "",
+                                  "title": text, "location": "", "url": url, "source": source})
+        box.logout()
+    except Exception as e:
+        return found, f"Could not read alert emails: {e}"
+    return found, f"Read LinkedIn and Naukri alert emails since {since:%d %b}."
+
+
+# ---------------------------------------------------------------- digest email
+
+
+def render(board_jobs, google_jobs, alert_jobs, notes, since):
+    def row(j, show_company=True):
+        comp = f"<b>{html.escape(j['company'])}</b> · " if show_company and j["company"] else ""
+        loc = f" <span style='color:#6b7280'>· {html.escape(j['location'])}</span>" if j["location"] else ""
+        return (f"<li style='margin:6px 0'>{comp}<a href='{html.escape(j['url'])}' "
+                f"style='color:#1d4ed8;text-decoration:none'>{html.escape(j['title'])}</a>{loc}</li>")
+
+    total = len(board_jobs) + len(google_jobs) + len(alert_jobs)
+    out = ["<div style='font-family:Inter,Arial,sans-serif;color:#111827;max-width:680px'>",
+           f"<h2 style='margin:0 0 4px'>Your job digest · {datetime.now(timezone.utc) + timedelta(hours=5, minutes=30):%a %d %b}</h2>",
+           f"<p style='color:#6b7280;margin:0 0 16px'>{total} new roles posted since {since + timedelta(hours=5, minutes=30):%d %b, %H:%M} IST</p>"]
+
+    target = board_jobs + [j for j in google_jobs if j["tier"] != "Not on your list"]
+    out.append("<h3 style='border-bottom:2px solid #6d28d9;padding-bottom:4px'>At companies on your list</h3>")
+    if not target:
+        out.append("<p style='color:#6b7280'>No new matching roles today.</p>")
+    for region in REGION_ORDER:
+        in_region = [j for j in target if j["region"] == region]
+        if not in_region:
+            continue
+        out.append(f"<h4 style='margin:14px 0 4px'>{region}</h4>")
+        for tier in TIER_ORDER:
+            items = sorted((j for j in in_region if j["tier"] == tier), key=lambda j: j["company"])
+            if items:
+                out.append(f"<div style='color:#6b7280;font-size:12px;margin-top:8px'>{tier.upper()}</div><ul style='margin:4px 0;padding-left:18px'>")
+                out += [row(j) for j in items]
+                out.append("</ul>")
+
+    others = [j for j in google_jobs if j["tier"] == "Not on your list"]
+    if others:
+        out.append("<h3 style='border-bottom:2px solid #2563eb;padding-bottom:4px'>Other companies (Google Jobs)</h3><ul style='padding-left:18px'>")
+        out += [row(j) for j in others]
+        out.append("</ul>")
+
+    if alert_jobs:
+        out.append("<h3 style='border-bottom:2px solid #0d9488;padding-bottom:4px'>From your LinkedIn & Naukri alerts</h3>")
+        for source in ("LinkedIn", "Naukri"):
+            items = [j for j in alert_jobs if j["source"] == source]
+            if items:
+                out.append(f"<div style='color:#6b7280;font-size:12px;margin-top:8px'>{source.upper()}</div><ul style='margin:4px 0;padding-left:18px'>")
+                out += [row(j, show_company=False) for j in items]
+                out.append("</ul>")
+
+    out.append("<p style='color:#9ca3af;font-size:12px;margin-top:24px'>" + "<br>".join(html.escape(n) for n in notes) + "</p></div>")
+    return total, "\n".join(out)
+
+
+def send(address, password, to, subject, body_html):
+    msg = MIMEMultipart("alternative")
+    msg["Subject"], msg["From"], msg["To"] = subject, address, to
+    msg.attach(MIMEText(body_html, "html", "utf-8"))
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as s:
+        s.login(address, password)
+        s.sendmail(address, [to], msg.as_string())
+
+
+# ---------------------------------------------------------------- main
+
+
+def main():
+    address = os.environ.get("GMAIL_ADDRESS", "").strip()
+    password = os.environ.get("GMAIL_APP_PASSWORD", "").replace(" ", "").strip()
+    to = os.environ.get("TO_EMAIL", "").strip() or address
+    dry = os.environ.get("DRY_RUN", "") == "1"
+    days = os.environ.get("LOOKBACK_DAYS", "").strip()
+    hours = float(days) * 24 if days else float(os.environ.get("LOOKBACK_HOURS") or 26)
+    since = datetime.now(timezone.utc) - timedelta(hours=hours)
+
+    companies = load_companies()
+    t0 = time.time()
+    board_jobs, coverage = search_company_boards(companies, since)
+    google_jobs, gnote = search_google_jobs(companies, os.environ.get("SERPAPI_KEY", "").strip())
+    alert_jobs, anote = read_alert_emails(address, password, since)
+
+    # drop Google results that duplicate a board result
+    seen = {(j["company"].lower(), j["title"].lower()) for j in board_jobs}
+    google_jobs = [j for j in google_jobs if (j["company"].lower(), j["title"].lower()) not in seen]
+
+    notes = [f"Checked the job boards of {len(coverage)} of {len(companies)} companies on your list "
+             f"(the rest use their own career sites).", gnote, anote]
+    total, body = render(board_jobs, google_jobs, alert_jobs, notes, since)
+
+    print(f"Finished in {time.time() - t0:.0f}s. {total} roles found.")
+    print("Companies found on job boards:")
+    print("\n".join("  " + c for c in sorted(coverage)))
+
+    with open(os.path.join(HERE, "digest.html"), "w", encoding="utf-8") as f:
+        f.write(body)
+
+    if dry:
+        print("DRY_RUN is on, so no email was sent.")
+        return
+    if not (address and password):
+        sys.exit("GMAIL_ADDRESS and GMAIL_APP_PASSWORD secrets are missing.")
+    ist = datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)
+    send(address, password, to, f"Job digest · {total} new roles · {ist:%d %b}", body)
+    print(f"Digest emailed to {to}.")
+
+
+if __name__ == "__main__":
+    main()

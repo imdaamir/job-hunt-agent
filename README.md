@@ -1,0 +1,34 @@
+# Aamir's job hunt agent
+
+Every day at 9:00 AM India time, this emails me one digest of new product and UX designer roles.
+
+## Where it looks
+
+1. **My target list** (`companies.csv`, about 320 companies from my master sheet). It checks each company's public job board on Greenhouse, Lever, Ashby and SmartRecruiters. Big companies with their own career sites (Google, Microsoft and others) are not covered by this part.
+2. **Google Jobs** (optional). Turns on when a `SERPAPI_KEY` secret is added; the free SerpApi plan is enough for the two searches a day it runs.
+3. **LinkedIn and Naukri alert emails** already in my Gmail. Set up job alerts on both sites and the digest picks them up.
+
+## What counts as a match
+
+- Titles: product designer, UX designer, UI/UX designer, interaction designer, experience designer, including senior roles.
+- Dropped: lead, principal, staff, manager, director, head, intern, and graphic, motion, brand or other non-product design roles.
+- Experience: roles asking for 5 or more years are dropped.
+- Location: Bengaluru first, then the rest of India, then the Gulf. Roles elsewhere in the world only for companies on the "Rest of the world" tab.
+- Only roles posted since the last daily run.
+
+## Secrets (Settings > Secrets and variables > Actions)
+
+| Name | What it is |
+| --- | --- |
+| `GMAIL_ADDRESS` | My Gmail address |
+| `GMAIL_APP_PASSWORD` | The 16-letter Gmail app password |
+| `TO_EMAIL` | Optional: send the digest somewhere else |
+| `SERPAPI_KEY` | Optional: turns on the Google Jobs search |
+
+## Running it now
+
+Actions tab > Daily job digest > Run workflow. "How many days back" can be raised (for example 7) to see a week of roles. "Test run" set to yes shows the results in the log without emailing.
+
+## Changing the list
+
+Edit `companies.csv` (company, tier, region, location).

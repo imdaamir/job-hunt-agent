@@ -1,0 +1,44 @@
+name: Daily job digest
+
+on:
+  schedule:
+    - cron: "30 3 * * *"   # 03:30 UTC = 9:00 AM India time, every day
+  workflow_dispatch:        # adds a "Run workflow" button for on-demand runs
+    inputs:
+      lookback_days:
+        description: "How many days back to look"
+        default: "1"
+      dry_run:
+        description: "Test run without sending the email (yes/no)"
+        default: "no"
+
+jobs:
+  digest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install requests
+
+      - name: Find jobs and send the digest
+        env:
+          GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          TO_EMAIL: ${{ secrets.TO_EMAIL }}
+          SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}
+          LOOKBACK_DAYS: ${{ inputs.lookback_days }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run == 'yes' && '1' || '' }}
+        run: python agent.py
+
+      - name: Keep a copy of the digest
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest
+          path: digest.html
+          if-no-files-found: ignore
